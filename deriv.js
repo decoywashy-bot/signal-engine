@@ -1,6 +1,6 @@
 const WebSocket = require('ws');
 
-const ENDPOINT = process.env.DERIV_ENDPOINT || 'wss://ws.derivws.com/websockets/v3?app_id=1089';
+const ENDPOINT = process.env.DERIV_ENDPOINT || 'wss://api.derivws.com/trading/v1/options/ws/public';
 const SYMBOL = process.env.DERIV_SYMBOL || 'XAUUSD';
 
 // Connects to Deriv, loads recent one-minute history, then streams live
