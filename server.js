@@ -4,159 +4,98 @@ const crypto = require('crypto');
 const WebSocket = require('ws');
 const axios = require('axios');
 
-// ---------- Config (server-side only, never from the request body) ----------
+const { Aggregator } = require('./candles');
+const { startFeed, SYMBOL } = require('./deriv');
+const { createStrategy } = require('./strategy');
+
+// ---------- Config ----------
 const PORT = process.env.PORT || 3000;
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
 const WS_TOKEN = process.env.WS_TOKEN;
-const ATR_THRESHOLD_PIPES = Number(process.env.ATR_THRESHOLD_PIPES);
-const MIN_RR = Number(process.env.MIN_RR || 2);
 const ELEVENLABS_API_KEY = process.env.ELEVENLABS_API_KEY;
 const ELEVENLABS_VOICE_ID = process.env.ELEVENLABS_VOICE_ID;
-const TTS_TIMEOUT_MS = 8000;
-const TTS_MAX_CHARS = 600;
+const PAIR_LABEL = process.env.PAIR_LABEL || SYMBOL;
 const DEDUPE_TTL_MS = 10 * 60 * 1000;
-const SESSIONS = new Set(['LONDON_OPEN', 'NY_OPEN']);
+const SIGNAL_COOLDOWN_MS = 15 * 60 * 1000; // minimum gap between signals
 
 for (const [name, val] of Object.entries({ WEBHOOK_SECRET, WS_TOKEN })) {
-    if (!val) {
-        console.error(`Missing required env var: ${name}`);
-        process.exit(1);
-    }
+    if (!val) { console.error(`Missing required env var: ${name}`); process.exit(1); }
 }
-if (!Number.isFinite(ATR_THRESHOLD_PIPES)) {
+if (!Number.isFinite(Number(process.env.ATR_THRESHOLD_PIPES))) {
     console.error('Missing or invalid env var: ATR_THRESHOLD_PIPES');
     process.exit(1);
 }
 
 const app = express();
 const server = http.createServer(app);
-
 app.use(express.json({ limit: '10kb' }));
 
-// ---------- Helpers ----------
-class ValidationError extends Error {}
-
 function safeEqual(a, b) {
-    const bufA = Buffer.from(String(a || ''));
-    const bufB = Buffer.from(String(b || ''));
-    return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+    const A = Buffer.from(String(a || ''));
+    const B = Buffer.from(String(b || ''));
+    return A.length === B.length && crypto.timingSafeEqual(A, B);
 }
 
-const isNum = (v) => typeof v === 'number' && Number.isFinite(v);
-
-// ---------- WebSocket (authenticated, with heartbeat) ----------
+// ---------- Dashboard WebSocket ----------
 const wss = new WebSocket.Server({
     server,
     verifyClient: (info, done) => {
         try {
             const url = new URL(info.req.url, 'http://localhost');
             done(safeEqual(url.searchParams.get('token'), WS_TOKEN), 401, 'Unauthorized');
-        } catch {
-            done(false, 400, 'Bad request');
-        }
+        } catch { done(false, 400, 'Bad request'); }
     }
 });
 
 const clients = new Set();
+let lastSignalMessage = null; // new dashboards get the latest signal on connect
+let feedStatus = 'starting';
 
 wss.on('connection', (ws) => {
     ws.isAlive = true;
     clients.add(ws);
+    ws.send(JSON.stringify({ type: 'status', feed: feedStatus, symbol: SYMBOL }));
+    if (lastSignalMessage) ws.send(JSON.stringify(lastSignalMessage));
     ws.on('pong', () => { ws.isAlive = true; });
-    ws.on('error', (err) => console.warn('WS error:', err.message));
+    ws.on('error', (e) => console.warn('WS error:', e.message));
     ws.on('close', () => clients.delete(ws));
 });
 
-const heartbeat = setInterval(() => {
+setInterval(() => {
     clients.forEach((ws) => {
-        if (!ws.isAlive) {
-            clients.delete(ws);
-            return ws.terminate();
-        }
+        if (!ws.isAlive) { clients.delete(ws); return ws.terminate(); }
         ws.isAlive = false;
         ws.ping();
     });
 }, 30000);
-wss.on('close', () => clearInterval(heartbeat));
 
 function broadcast(data) {
     const payload = JSON.stringify(data);
-    clients.forEach((client) => {
-        if (client.readyState === WebSocket.OPEN) {
-            client.send(payload);
-        }
-    });
+    clients.forEach((c) => { if (c.readyState === WebSocket.OPEN) c.send(payload); });
 }
 
-// ---------- ElevenLabs TTS ----------
+// ---------- Voice (ElevenLabs) ----------
 async function generateAudio(text) {
     if (!ELEVENLABS_API_KEY || !ELEVENLABS_VOICE_ID) return null;
-
     try {
-        const response = await axios({
+        const r = await axios({
             method: 'post',
             url: `https://api.elevenlabs.io/v1/text-to-speech/${ELEVENLABS_VOICE_ID}`,
-            headers: {
-                'Accept': 'audio/mpeg',
-                'xi-api-key': ELEVENLABS_API_KEY,
-                'Content-Type': 'application/json'
-            },
-            data: {
-                text: text.slice(0, TTS_MAX_CHARS),
-                model_id: 'eleven_multilingual_v2',
-                voice_settings: { stability: 0.5, similarity_boost: 0.75 }
-            },
+            headers: { Accept: 'audio/mpeg', 'xi-api-key': ELEVENLABS_API_KEY, 'Content-Type': 'application/json' },
+            data: { text: text.slice(0, 600), model_id: 'eleven_multilingual_v2', voice_settings: { stability: 0.5, similarity_boost: 0.75 } },
             responseType: 'arraybuffer',
-            timeout: TTS_TIMEOUT_MS
+            timeout: 8000
         });
-        return Buffer.from(response.data).toString('base64');
-    } catch (error) {
-        console.error('TTS Generation Error:', error.message);
+        return Buffer.from(r.data).toString('base64');
+    } catch (e) {
+        console.error('TTS error:', e.message);
         return null;
     }
 }
 
-// ---------- Validation ----------
-function validateTradeParams(b) {
-    if (!SESSIONS.has(b.session)) {
-        throw new ValidationError('Outside designated session killzones');
-    }
-
-    if (!isNum(b.atr)) throw new ValidationError('Missing or invalid atr');
-    if (b.atr > ATR_THRESHOLD_PIPES) {
-        throw new ValidationError('ATR exhausted; avoid late entry');
-    }
-
-    if (typeof b.pair !== 'string' || !b.pair) throw new ValidationError('Missing pair');
-    const direction = String(b.direction || '').toUpperCase();
-    if (direction !== 'BUY' && direction !== 'SELL') {
-        throw new ValidationError('Direction must be BUY or SELL');
-    }
-
-    const entry = Number(b.entryZone);
-    const sl = Number(b.stopLoss);
-    const tp = Number(b.takeProfit);
-    if (![entry, sl, tp].every(Number.isFinite)) {
-        throw new ValidationError('Invalid price levels');
-    }
-
-    // Levels must be on the correct side of entry for the direction
-    const sidesOk = direction === 'BUY'
-        ? sl < entry && tp > entry
-        : sl > entry && tp < entry;
-    if (!sidesOk) throw new ValidationError('Stop loss / take profit on wrong side of entry');
-
-    // Compute R:R server-side instead of trusting the sender
-    const rr = Math.abs(tp - entry) / Math.abs(entry - sl);
-    if (rr < MIN_RR) {
-        throw new ValidationError(`Risk-reward ${rr.toFixed(2)} below minimum 1:${MIN_RR}`);
-    }
-
-    return { direction, entry, sl, tp, rr };
-}
-
-// ---------- Deduplication (webhook retries) ----------
+// ---------- Publish a signal ----------
 const seen = new Map();
+let lastSignalAt = 0;
 
 function isDuplicate(key) {
     const now = Date.now();
@@ -166,65 +105,83 @@ function isDuplicate(key) {
     return false;
 }
 
-// ---------- Webhook ----------
+async function publishSignal(s) {
+    const now = Date.now();
+    if (now - lastSignalAt < SIGNAL_COOLDOWN_MS) return; // avoid back to back signals
+    const key = `${PAIR_LABEL}|${s.direction}|${s.entry.toFixed(2)}|${s.time}`;
+    if (isDuplicate(key)) return;
+    lastSignalAt = now;
+
+    const fmt = (n) => Number(n.toFixed(2));
+    const rationale =
+        `${s.direction} setup on ${PAIR_LABEL} in the ${s.session.replace('_', ' ').toLowerCase()}. ` +
+        `Higher timeframe bias is ${s.bias}. A liquidity sweep was followed by a structure shift, ` +
+        `confirmed by an ${s.trigger}. ` +
+        `Entry ${fmt(s.entry)}, stop loss ${fmt(s.stop)}, take profit ${fmt(s.target)}, risk-reward ${s.rr.toFixed(2)}.`;
+
+    const timestamp = new Date().toISOString();
+    const message = {
+        type: 'signal',
+        timestamp,
+        signal: {
+            pair: PAIR_LABEL,
+            direction: s.direction,
+            entryZone: fmt(s.entry),
+            stopLoss: fmt(s.stop),
+            takeProfit: fmt(s.target),
+            riskReward: Number(s.rr.toFixed(2)),
+            rationale,
+            audio: null
+        }
+    };
+    lastSignalMessage = message;
+    broadcast(message);
+    console.log('Signal:', s.direction, PAIR_LABEL, fmt(s.entry), 'SL', fmt(s.stop), 'TP', fmt(s.target));
+
+    const audio = await generateAudio(rationale);
+    if (audio) broadcast({ type: 'audio', timestamp, audio });
+}
+
+// ---------- Live strategy ----------
+const m5 = new Aggregator(5);
+const h1 = new Aggregator(60);
+const h4 = new Aggregator(240);
+const strategy = createStrategy();
+
+function feedCandle(m1) {
+    h1.add(m1);
+    h4.add(m1);
+    const closedM5 = m5.add(m1);
+    return closedM5;
+}
+
+startFeed({
+    onStatus: (s) => {
+        feedStatus = s;
+        console.log('Deriv feed:', s);
+        broadcast({ type: 'status', feed: s, symbol: SYMBOL });
+    },
+    onHistory: (candles) => {
+        // Warm up the higher timeframes. No signals fire during history.
+        candles.forEach((c) => feedCandle(c));
+        console.log(`Loaded ${candles.length} history candles. M5: ${m5.candles.length}, H4: ${h4.candles.length}`);
+    },
+    onCandle: (m1) => {
+        const closedM5 = feedCandle(m1);
+        if (!closedM5) return;
+        const signal = strategy.onM5Close(m5.candles, h4.candles);
+        if (signal) publishSignal(signal).catch((e) => console.error('publish error:', e));
+    }
+});
+
+// ---------- Optional webhook (kept from before) ----------
 app.post('/webhook/signal', async (req, res) => {
-    // Auth: shared secret in header
-    if (!safeEqual(req.get('x-webhook-secret'), WEBHOOK_SECRET)) {
-        return res.sendStatus(401);
-    }
-
-    try {
-        const s = req.body || {};
-        const { direction, entry, sl, tp, rr } = validateTradeParams(s);
-
-        const dedupeKey = s.id || `${s.pair}|${direction}|${entry}|${sl}|${tp}`;
-        if (isDuplicate(dedupeKey)) {
-            return res.status(200).send({ status: 'DUPLICATE_IGNORED' });
-        }
-
-        // Rationale only states what the payload actually provides
-        const parts = [`${direction} setup on ${s.pair}.`];
-        if (s.h4Bias) parts.push(`Higher timeframe bias is ${s.h4Bias}.`);
-        if (s.liquidityLevel) parts.push(`Liquidity level noted at ${s.liquidityLevel}.`);
-        parts.push(`Entry ${entry}, stop loss ${sl}, take profit ${tp}, risk-reward ${rr.toFixed(2)}.`);
-        const rationale = parts.join(' ');
-
-        const timestamp = new Date().toISOString();
-
-        // 1. Send the signal immediately, no waiting on TTS
-        broadcast({
-            type: 'signal',
-            timestamp,
-            signal: {
-                pair: s.pair,
-                direction,
-                entryZone: entry,
-                stopLoss: sl,
-                takeProfit: tp,
-                riskReward: Number(rr.toFixed(2)),
-                rationale,
-                audio: null
-            }
-        });
-
-        res.status(200).send({ status: 'SIGNAL_BROADCASTED', rationale });
-
-        // 2. Push audio as a follow-up when ready
-        const audio = await generateAudio(rationale);
-        if (audio) broadcast({ type: 'audio', timestamp, audio });
-
-    } catch (error) {
-        if (error instanceof ValidationError) {
-            console.warn('Signal Filtered:', error.message);
-            return res.status(400).send({ status: 'SIGNAL_REJECTED', reason: error.message });
-        }
-        console.error('Unexpected error:', error);
-        if (!res.headersSent) {
-            res.status(500).send({ status: 'INTERNAL_ERROR' });
-        }
-    }
+    if (!safeEqual(req.get('x-webhook-secret'), WEBHOOK_SECRET)) return res.sendStatus(401);
+    res.status(200).send({ status: 'WEBHOOK_DISABLED', note: 'Signals now come from the built in strategy.' });
 });
 
-server.listen(PORT, () => {
-    console.log(`Signal Engine running on port ${PORT}`);
+app.get('/health', (req, res) => {
+    res.send({ ok: true, feed: feedStatus, symbol: SYMBOL, m5Candles: m5.candles.length, h4Candles: h4.candles.length });
 });
+
+server.listen(PORT, () => console.log(`Signal Engine v2 running on port ${PORT}`));
