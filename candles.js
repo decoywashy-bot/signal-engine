@@ -35,4 +35,22 @@ class Aggregator {
     }
 }
 
-module.exports = { Aggregator };
+// Rebuilds candles of any size from a list of one-minute candles.
+function resample(m1List, minutes) {
+    const size = minutes * 60;
+    const out = [];
+    for (const m of m1List) {
+        const b = m.t - (m.t % size);
+        const last = out[out.length - 1];
+        if (last && last.t === b) {
+            last.h = Math.max(last.h, m.h);
+            last.l = Math.min(last.l, m.l);
+            last.c = m.c;
+        } else {
+            out.push({ t: b, o: m.o, h: m.h, l: m.l, c: m.c });
+        }
+    }
+    return out;
+}
+
+module.exports = { Aggregator, resample };
