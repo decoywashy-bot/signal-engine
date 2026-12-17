@@ -22,7 +22,7 @@ function startFeed({ onHistory, onCandle, onStatus }) {
         ws.send(JSON.stringify({
             ticks_history: SYMBOL,
             adjust_start_time: 1,
-            count: 1000,
+            count: 5000,
             end: 'latest',
             granularity: 60,
             style: 'candles',
