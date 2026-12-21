@@ -186,12 +186,17 @@ async function publishSignal(s) {
 const m5 = new Aggregator(5);
 const h1 = new Aggregator(60);
 const h4 = new Aggregator(240);
+let h4Store=[];
 const strategy = createStrategy();
 
 function feedCandle(m1) {
     h1.add(m1);
     h4.add(m1);
     return m5.add(m1);
+}
+function onH4History(list) {
+  h4Store = list;
+  console.log('Loaded ' + list.length + ' real H4 candles');
 }
 
 startFeed({
@@ -210,7 +215,8 @@ startFeed({
         try { broadcast({ type: 'm1', candle: m1 }); } catch (e) { console.warn('m1 broadcast error:', e.message); }
         const closedM5 = feedCandle(m1);
         if (!closedM5) return;
-        const signal = strategy.onM5Close(m5.candles, h4.candles);
+        const h4Use = h4Store.length >= 7 ? h4Store : h4.candles;
+const signal = strategy.onM5Close(m5.candles, h4Use);
         if (signal) publishSignal(signal).catch((e) => console.error('publish error:', e));
     }
 });
