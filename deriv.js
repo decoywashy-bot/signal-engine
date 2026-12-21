@@ -11,7 +11,7 @@ let SYMBOL = WANTED;
 // one-minute history, then streams live one-minute candles.
 // Calls onCandle(m1) for every CLOSED one-minute candle.
 // Reconnects automatically if the connection drops.
-function startFeed({ onHistory, onCandle, onStatus }) {
+function startFeed({ onHistory, onCandle, onStatus, onH4History }) {
     let ws;
     let pingTimer = null;
     let closedByUs = false;
@@ -28,6 +28,15 @@ function startFeed({ onHistory, onCandle, onStatus }) {
             style: 'candles',
             subscribe: 1
         }));
+            ws.send(JSON.stringify({
+        ticks_history: SYMBOL,
+        adjust_start_time: 1,
+        count: 60,
+        end: 'latest',
+        granularity: 14400,
+        style: 'candles',
+        req_id: 4444
+    }));
     }
 
     // Looks through Deriv's list for something that matches the wanted name
@@ -67,6 +76,15 @@ function startFeed({ onHistory, onCandle, onStatus }) {
                 onStatus && onStatus('error: ' + msg.error.message);
                 return;
             }
+                // Real H4 candles for bias
+    if (msg.req_id === 4444 && Array.isArray(msg.candles)) {
+        const h4list = msg.candles.map((c) => ({
+            t: c.epoch, o: +c.open, h: +c.high, l: +c.low, c: +c.close
+        }));
+        console.log('Deriv sent ' + h4list.length + ' H4 candles');
+        if (typeof onH4History === 'function') onH4History(h4list);
+        return;
+    }
 
             // Step 2: the symbol list arrived, pick the right name, then ask for candles
             if (msg.msg_type === 'active_symbols') {
