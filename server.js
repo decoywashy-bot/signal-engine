@@ -200,6 +200,7 @@ function onH4History(list) {
 }
 
 startFeed({
+        onH4History: onH4History,
     onStatus: (s) => {
         feedStatus = s;
         console.log('Deriv feed:', s);
