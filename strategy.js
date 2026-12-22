@@ -156,7 +156,7 @@ function createStrategy() {
         return null;
     }
 
-    return { onM5Close };
+       return { onM5Close, getProgress: () => lastProgress };
 }
 
 module.exports = { createStrategy, CFG };
