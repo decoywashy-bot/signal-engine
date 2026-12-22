@@ -75,6 +75,7 @@ function createStrategy() {
     let startIndex = 0;     // M5 candle count when the setup began
     let sweepExtreme = null;
     let brokenLevel = null;
+    let lastProgress = { percent: 0, steps: [], levels: {} };
 
     function reset() { stage = 0; dir = 0; sweepExtreme = null; brokenLevel = null; }
 
@@ -85,6 +86,7 @@ function createStrategy() {
         const session = sessionOf(bar.t);
         const { bias, hi, lo } = h4Bias(h4, bar.c);, 16), 
         console.log('M5', new Date(bar.t * 1000).toISOString().slice(11, 16), 'session', session, 'bias', bias, 'stage', stage, 'h4', h4.length);
+                lastProgress = { percent: bias ? 25 : 0, steps: bias ? ['Bias ' + (bias === 1 ? 'BUY' : 'SELL')] : [], levels: {} };
         if (!bias) return null;
 
         if (stage !== 0 && n - startIndex > CFG.setupExpiryBars) reset();
