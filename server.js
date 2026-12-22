@@ -218,6 +218,7 @@ startFeed({
         if (!closedM5) return;
         const h4Use = h4Store.length >= 7 ? h4Store : h4.candles;
 const signal = strategy.onM5Close(m5.candles, h4Use);
+                try { broadcast({ type: 'progress', progress: strategy.getProgress() }); } catch (e) { console.warn('progress error:', e.message); }
         if (signal) publishSignal(signal).catch((e) => console.error('publish error:', e));
     }
 });
