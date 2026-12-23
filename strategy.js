@@ -84,7 +84,7 @@ function createStrategy() {
         if (n < CFG.sweepLookback + 5) return null;
         const bar = m5[n - 1], prev = m5[n - 2];
         const session = sessionOf(bar.t);
-        const { bias, hi, lo } = h4Bias(h4, bar.c);, 16), 
+        const { bias, hi, lo } = h4Bias(h4, bar.c);
         console.log('M5', new Date(bar.t * 1000).toISOString().slice(11, 16), 'session', session, 'bias', bias, 'stage', stage, 'h4', h4.length);
                 lastProgress = { percent: bias ? 25 : 0, steps: bias ? ['Bias ' + (bias === 1 ? 'BUY' : 'SELL')] : [], levels: {} };
         if (!bias) return null;
