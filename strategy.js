@@ -86,7 +86,20 @@ function createStrategy() {
         const session = sessionOf(bar.t);
         const { bias, hi, lo } = h4Bias(h4, bar.c);
         console.log('M5', new Date(bar.t * 1000).toISOString().slice(11, 16), 'session', session, 'bias', bias, 'stage', stage, 'h4', h4.length);
-                lastProgress = { percent: bias ? 25 : 0, steps: bias ? ['Bias ' + (bias === 1 ? 'BUY' : 'SELL')] : [], levels: {} };
+                       const mins = new Date(bar.t * 1000).getUTCHours() * 60 + new Date(bar.t * 1000).getUTCMinutes();
+        const rangeSlice = m5.slice(-30, -6);
+        const progLevels = {
+            rangeLow: Math.min(...rangeSlice.map((c) => c.l)),
+            rangeHigh: Math.max(...rangeSlice.map((c) => c.h))
+        };
+        if (brokenLevel !== null) progLevels.shiftLevel = brokenLevel;
+        const progSteps = [];
+        let progPct = 0;
+        if (bias) { progPct += 25; progSteps.push('Bias ' + (bias === 1 ? 'BUY' : 'SELL')); }
+        if (bias && session) { progPct += 25; progSteps.push('In session window'); }
+        if (stage >= 1) { progPct += 25; progSteps.push('Sweep done'); }
+        if (stage >= 2) { progPct += 15; progSteps.push('Structure shift'); }
+        lastProgress = { percent: progPct, steps: progSteps, levels: progLevels };
         if (!bias) return null;
 
         if (stage !== 0 && n - startIndex > CFG.setupExpiryBars) reset();
